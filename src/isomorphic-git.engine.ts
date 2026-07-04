@@ -52,6 +52,23 @@ export class IsomorphicGitEngine implements GitEngine {
         await git.init({ fs, dir: this.ctx.workDir, defaultBranch: this.ctx.branch });
         await git.addRemote({ fs, dir: this.ctx.workDir, remote: 'origin', url: this.ctx.repositoryUrl });
       }
+
+      // Cloning an EMPTY remote succeeds but leaves HEAD on the server's unborn
+      // default branch (often not ours). Commits then land off-branch and every
+      // push fails with "Could not find <branch>". Pin HEAD to the configured
+      // branch so the first commit creates it.
+      try {
+        await git.resolveRef({ fs, dir: this.ctx.workDir, ref: `refs/heads/${this.ctx.branch}` });
+      } catch {
+        await git.writeRef({
+          fs,
+          dir: this.ctx.workDir,
+          ref: 'HEAD',
+          value: `refs/heads/${this.ctx.branch}`,
+          symbolic: true,
+          force: true,
+        });
+      }
     }
 
     this.initialized = true;
@@ -73,13 +90,23 @@ export class IsomorphicGitEngine implements GitEngine {
   }
 
   async commitAndPush(message: string): Promise<string | null> {
-    const status = await git.statusMatrix({
-      fs,
-      dir: this.ctx.workDir,
-      filepaths: [this.ctx.filePath],
-    });
-    const changed = status.some(([, head, workdir, stage]) => head !== workdir || workdir !== stage);
-    if (!changed) return null;
+    // Compare working file bytes against the HEAD blob directly. statusMatrix
+    // trusts (size, whole-second mtime) and skips hashing, so a same-size write
+    // within the same second is silently treated as clean — unacceptable for a
+    // backup tool. Byte comparison is deterministic and this is a single small file.
+    const workContent = await fsp.readFile(path.join(this.ctx.workDir, this.ctx.filePath));
+    try {
+      const head = await git.resolveRef({ fs, dir: this.ctx.workDir, ref: 'HEAD' });
+      const { blob } = await git.readBlob({
+        fs,
+        dir: this.ctx.workDir,
+        oid: head,
+        filepath: this.ctx.filePath,
+      });
+      if (Buffer.from(blob).equals(workContent)) return null;
+    } catch {
+      // No HEAD commit yet, or file absent from HEAD — treat as changed.
+    }
 
     await git.add({ fs, dir: this.ctx.workDir, filepath: this.ctx.filePath });
     const sha = await git.commit({
@@ -88,14 +115,25 @@ export class IsomorphicGitEngine implements GitEngine {
       message,
       author: { name: this.ctx.commitName, email: this.ctx.commitEmail },
     });
-    await git.push({
+
+    // isomorphic-git reports per-ref rejections in the result instead of
+    // throwing; a backup must never claim success on a rejected push.
+    const result = await git.push({
       fs,
       http,
       dir: this.ctx.workDir,
       remote: 'origin',
-      ref: this.ctx.branch,
+      ref: `refs/heads/${this.ctx.branch}`,
+      remoteRef: `refs/heads/${this.ctx.branch}`,
       onAuth: this.onAuth,
     });
+    if (result.ok === false) {
+      throw new Error(`Push failed: ${result.error ?? 'unknown error'}`);
+    }
+    const refError = result.refs?.[`refs/heads/${this.ctx.branch}`]?.error;
+    if (refError) {
+      throw new Error(`Push rejected for ${this.ctx.branch}: ${refError}`);
+    }
     return sha;
   }
 }
