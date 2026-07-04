@@ -27,6 +27,7 @@ export class GitBackupPlatform implements DynamicPlatformPlugin {
   private readonly cfg: GitBackupConfig;
   private service?: GitBackupService;
   private watcher?: FSWatcher;
+  private pollTimer?: NodeJS.Timeout;
   private intervalTimer?: NodeJS.Timeout;
   private inFlight = false;
   private pending = false;
@@ -41,7 +42,16 @@ export class GitBackupPlatform implements DynamicPlatformPlugin {
 
     if (!this.validate()) return;
 
-    this.api.on(APIEvent.DID_FINISH_LAUNCHING, () => this.start());
+    this.api.on(APIEvent.DID_FINISH_LAUNCHING, () => {
+      // Never let plugin startup take Homebridge down (e.g. EMFILE thrown
+      // synchronously by fs.watch when the host is out of inotify instances).
+      try {
+        this.start();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.log.error(`${PLATFORM_NAME} failed to start (${msg}). Scheduled backups disabled.`);
+      }
+    });
     this.api.on(APIEvent.SHUTDOWN, () => this.stop());
   }
 
@@ -167,41 +177,59 @@ export class GitBackupPlatform implements DynamicPlatformPlugin {
     const resolvedDir = path.resolve(configDir);
     const resolvedConfig = path.resolve(configPath);
 
-    const watcher = chokidar.watch(configDir, {
-      persistent: true,
-      ignoreInitial: true,
-      depth: 0,
-      ignored: (entry: string): boolean => {
-        const r = path.resolve(entry);
-        return r !== resolvedDir && r !== resolvedConfig;
-      },
-      awaitWriteFinish: { stabilityThreshold: WATCHER_DEBOUNCE_MS, pollInterval: 100 },
-    });
-    this.watcher = watcher;
-    this.wireWatcher(watcher, configPath);
+    try {
+      const watcher = chokidar.watch(configDir, {
+        persistent: true,
+        ignoreInitial: true,
+        depth: 0,
+        ignored: (entry: string): boolean => {
+          const r = path.resolve(entry);
+          return r !== resolvedDir && r !== resolvedConfig;
+        },
+        awaitWriteFinish: { stabilityThreshold: WATCHER_DEBOUNCE_MS, pollInterval: 100 },
+      });
+      this.watcher = watcher;
+      this.wireWatcher(watcher, configPath);
+    } catch (err) {
+      // fs.watch throws EMFILE/ENOSPC *synchronously* when inotify_init fails;
+      // chokidar propagates it out of watch() before any 'error' handler exists.
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log.warn(
+        `Could not start the inotify config watcher (${msg}). Falling back to polling.`,
+      );
+      this.fallBackToPolling(configPath);
+    }
   }
 
   /**
-   * Fallback watcher used when inotify is exhausted (EMFILE/ENOSPC): poll
-   * config.json directly. Polling uses periodic fs.stat — no inotify instances,
-   * no held descriptors — and re-stat'ing the path survives atomic renames.
+   * Fallback watcher used when inotify is exhausted (EMFILE/ENOSPC): a bare
+   * fs.stat interval loop. No chokidar, no inotify instances, no descriptors
+   * held between ticks — nothing left that can fail under FD pressure. A stat
+   * error on one tick (e.g. mid atomic-rename) is simply skipped.
    */
   private fallBackToPolling(configPath: string): void {
+    if (this.polling) return; // already degraded; don't stack pollers
     this.polling = true;
+
     if (this.watcher) {
-      void this.watcher.close();
+      this.watcher.close().catch(() => {});
       this.watcher = undefined;
     }
-    const poller = chokidar.watch(configPath, {
-      persistent: true,
-      ignoreInitial: true,
-      usePolling: true,
-      interval: WATCHER_POLL_MS,
-      awaitWriteFinish: { stabilityThreshold: WATCHER_DEBOUNCE_MS, pollInterval: 100 },
-    });
-    this.watcher = poller;
-    this.wireWatcher(poller, configPath);
-    this.log.info(`Now polling ${configPath} every ${Math.round(WATCHER_POLL_MS / 1000)}s for changes.`);
+
+    let last: { mtimeMs: number; size: number } | undefined;
+    this.pollTimer = setInterval(() => {
+      fs.stat(configPath, (err, st) => {
+        if (err) return; // transient (atomic rename in progress) — next tick catches up
+        const changed =
+          last !== undefined && (st.mtimeMs !== last.mtimeMs || st.size !== last.size);
+        last = { mtimeMs: st.mtimeMs, size: st.size };
+        if (changed) void this.runBackup('config change (poll)');
+      });
+    }, WATCHER_POLL_MS);
+
+    this.log.info(
+      `Now polling ${configPath} every ${Math.round(WATCHER_POLL_MS / 1000)}s for changes.`,
+    );
   }
 
   private wireWatcher(watcher: FSWatcher, configPath: string): void {
@@ -223,7 +251,12 @@ export class GitBackupPlatform implements DynamicPlatformPlugin {
             'Falling back to polling config.json. For the efficient inotify watcher, raise ' +
             'fs.inotify.max_user_instances and fs.inotify.max_user_watches on the host.',
         );
-        this.fallBackToPolling(configPath);
+        try {
+          this.fallBackToPolling(configPath);
+        } catch (fallbackErr) {
+          const m = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+          this.log.error(`Polling fallback failed (${m}). Relying on scheduled backups only.`);
+        }
         return;
       }
       // Never fatal: a dead watcher just means we rely on scheduled backups.
@@ -266,8 +299,12 @@ export class GitBackupPlatform implements DynamicPlatformPlugin {
       clearInterval(this.intervalTimer);
       this.intervalTimer = undefined;
     }
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = undefined;
+    }
     if (this.watcher) {
-      void this.watcher.close();
+      this.watcher.close().catch(() => {});
       this.watcher = undefined;
     }
   }
