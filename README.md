@@ -2,7 +2,6 @@
 
 [![npm version](https://img.shields.io/npm/v/homebridge-git-backup.svg)](https://www.npmjs.com/package/homebridge-git-backup)
 [![npm downloads](https://img.shields.io/npm/dt/homebridge-git-backup.svg)](https://www.npmjs.com/package/homebridge-git-backup)
-[![verified-by-homebridge](https://badgen.net/badge/homebridge/verified/purple)](https://homebridge.io)
 [![license](https://img.shields.io/npm/l/homebridge-git-backup.svg)](./LICENSE)
 
 Homebridge plugin that backs up your Homebridge `config.json` to **any Git remote** — GitHub, Forgejo, Gitea, GitLab, Bitbucket, or a self-hosted git server — every time the config changes and on a schedule.
