@@ -22,11 +22,19 @@ export interface GitEngineContext {
 export interface GitEngine {
   /** Clone the remote into workDir, or init an empty repo if it's unreachable. Idempotent. */
   ensureRepo(): Promise<void>;
-  /** Best-effort fast-forward of the local branch from the remote. Never throws. */
+  /**
+   * Best-effort sync of the local branch from the remote. Never throws. Keeps
+   * local commits that sit on top of the remote head (a pending push), but
+   * resets a diverged/history-less workdir onto the remote head — the service
+   * rewrites the backed-up file immediately afterwards, and a stranded local
+   * history could otherwise never be pushed.
+   */
   fastForward(): Promise<void>;
   /**
    * Stage filePath; if it changed, commit `message` and push to the branch.
-   * Returns the new commit SHA, or null when there was nothing to commit.
+   * If unchanged but HEAD is not on the remote (an earlier push failed), push
+   * the pending commit. Returns the pushed commit SHA, or null when the remote
+   * already holds this exact content.
    */
   commitAndPush(message: string): Promise<string | null>;
 }

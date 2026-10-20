@@ -1,6 +1,6 @@
 import { promises as fsp } from 'node:fs';
 import * as path from 'node:path';
-import simpleGit, { SimpleGit } from 'simple-git';
+import { simpleGit, type SimpleGit } from 'simple-git';
 
 import { GitEngine, GitEngineContext, errMessage, pathExists } from './git-engine';
 
@@ -40,10 +40,20 @@ export class SshGitEngine implements GitEngine {
     const env: NodeJS.ProcessEnv = { ...process.env };
     delete env.GIT_EDITOR;
     delete env.GIT_SEQUENCE_EDITOR;
+    // simple-git >= 4 also refuses an inherited PAGER / GIT_PAGER without an
+    // unsafe opt-in; we never page output, so strip those too.
+    delete env.PAGER;
+    delete env.GIT_PAGER;
     // allowUnsafeSshCommand: simple-git blocks GIT_SSH_COMMAND by default as an
     // arbitrary-command-execution guard. Driving the deploy key through a custom
     // SSH command is exactly this engine's purpose, so we opt in deliberately.
-    return simpleGit({ baseDir: dir, unsafe: { allowUnsafeSshCommand: true } }).env({
+    return simpleGit({
+      baseDir: dir,
+      unsafe: { allowUnsafeSshCommand: true },
+      // simple-git >= 4's environment guard also blocks GIT_SSH_COMMAND unless
+      // the variable is explicitly allowed, on top of the unsafe opt-in above.
+      allowEnvironment: ['GIT_SSH_COMMAND', 'GIT_TERMINAL_PROMPT'],
+    }).env({
       ...env,
       GIT_SSH_COMMAND: this.sshCommand,
       GIT_TERMINAL_PROMPT: '0',
@@ -82,6 +92,17 @@ export class SshGitEngine implements GitEngine {
         await g.raw(['symbolic-ref', 'HEAD', `refs/heads/${this.ctx.branch}`]);
         await g.addRemote('origin', this.ctx.repositoryUrl);
       }
+    } else {
+      // An existing workdir is never re-cloned; repair a stale origin so a
+      // changed repositoryUrl does not keep pushing to the wrong remote.
+      const g = this.client(this.ctx.workDir);
+      const origin = (await g.getRemotes(true)).find((r) => r.name === 'origin');
+      if (!origin) {
+        await g.addRemote('origin', this.ctx.repositoryUrl);
+      } else if (origin.refs.fetch !== this.ctx.repositoryUrl) {
+        await g.removeRemote('origin');
+        await g.addRemote('origin', this.ctx.repositoryUrl);
+      }
     }
 
     // Ensure commits have an author regardless of host-level git config.
@@ -93,12 +114,48 @@ export class SshGitEngine implements GitEngine {
   }
 
   async fastForward(): Promise<void> {
+    const g = this.client(this.ctx.workDir);
     try {
-      const g = this.client(this.ctx.workDir);
       await g.fetch('origin', this.ctx.branch);
-      await g.merge(['--ff-only', `origin/${this.ctx.branch}`]);
     } catch (err) {
       this.ctx.log.debug(`Fast-forward skipped: ${errMessage(err)}`);
+      return;
+    }
+    const remoteRef = `origin/${this.ctx.branch}`;
+    const remoteHead = await g.revparse([remoteRef]).catch(() => '');
+    if (!remoteHead.trim()) {
+      return; // Empty remote: local commits (if any) become the first push.
+    }
+    try {
+      await g.merge(['--ff-only', remoteRef]);
+      return;
+    } catch {
+      // Behind is ff-only above; reaching here means divergence (or unborn HEAD).
+    }
+    try {
+      // Local commits on top of the remote head are a pending push — keep them.
+      await g.raw(['merge-base', '--is-ancestor', remoteRef, 'HEAD']);
+      return;
+    } catch {
+      // Diverged or history-less local state (e.g. an earlier `git init`
+      // fallback) can never fast-forward. The workdir is disposable — the
+      // service rewrites the config file right after this — so reset onto the
+      // remote head and let the next commit land on real history.
+    }
+    try {
+      this.ctx.log.warn(
+        'Local backup history does not contain the remote head; resetting the backup workdir to the remote branch.',
+      );
+      await g.reset(['--hard', remoteRef]);
+    } catch {
+      // Unborn HEAD (no local commit yet): `reset --hard` cannot resolve HEAD,
+      // so point the branch ref at the remote head first.
+      try {
+        await g.raw(['update-ref', `refs/heads/${this.ctx.branch}`, remoteRef]);
+        await g.reset(['--hard', remoteRef]);
+      } catch (err) {
+        this.ctx.log.debug(`Fast-forward skipped: ${errMessage(err)}`);
+      }
     }
   }
 
@@ -106,9 +163,18 @@ export class SshGitEngine implements GitEngine {
     const g = this.client(this.ctx.workDir);
     await g.add(this.ctx.filePath);
 
-    // Nothing staged for our file => identical content => nothing to do.
+    // Nothing staged for our file => identical content. Still push when HEAD
+    // is not the fetched remote head: a previous run may have committed
+    // without a successful push (e.g. credentials fixed afterwards).
     const staged = await g.diff(['--cached', '--name-only']);
-    if (!staged.trim()) return null;
+    if (!staged.trim()) {
+      const head = (await g.revparse(['HEAD']).catch(() => '')).trim();
+      if (!head) return null;
+      const remote = (await g.revparse([`origin/${this.ctx.branch}`]).catch(() => '')).trim();
+      if (remote === head) return null;
+      await g.push('origin', this.ctx.branch);
+      return head;
+    }
 
     const result = await g.commit(message);
     await g.push('origin', this.ctx.branch);
