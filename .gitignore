@@ -2,3 +2,10 @@ node_modules
 dist
 *.tgz
 .DS_Store
+.nmpignore
+.gitattributes
+
+# Local tooling and OS files
+.gitignore
+.gitguardian*
+.claude
